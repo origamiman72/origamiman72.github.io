@@ -13,11 +13,15 @@ from PIL import ExifTags, Image, ImageOps
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
-EXIF_DATE_ORIGINAL = next(
-    (k for k, v in ExifTags.TAGS.items() if v == "DateTimeOriginal"),
-    36867,
-)
+EXIF_DATE_TAGS = [
+    tag_id
+    for name in ("DateTimeOriginal", "DateTimeDigitized", "DateTime")
+    for tag_id in (next((k for k, v in ExifTags.TAGS.items() if v == name), None),)
+    if tag_id is not None
+] or [36867, 36868, 306]
+
 EXIF_IFD_TAG = 0x8769
+DATE_RE = re.compile(r"((?:19|20)\d{2})[-:/.](\d{2})[-:/.](\d{2})(?:[T\s](\d{2}):(\d{2}):(\d{2}))?")
 
 
 def sha256_file(path: Path) -> str:
@@ -28,25 +32,71 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def extract_date_meta(path: Path, exif_dict: dict | None = None) -> tuple[str, str]:
-    try:
-        if exif_dict:
-            raw = exif_dict.get(EXIF_DATE_ORIGINAL)
-            if not raw and EXIF_IFD_TAG in exif_dict:
-                raw = exif_dict.get_ifd(EXIF_IFD_TAG).get(EXIF_DATE_ORIGINAL)
-            if raw:
-                text = str(raw).strip()
-                try:
-                    dt = datetime.strptime(text[:19], "%Y:%m:%d %H:%M:%S")
-                    return str(dt.year), dt.strftime("%Y-%m-%dT%H:%M:%S")
-                except ValueError:
-                    match = re.search(r"((?:19|20)\d{2})", text)
-                    if match:
-                        yr = match.group(1)
-                        return yr, f"{yr}-01-01T00:00:00"
-    except Exception:
-        pass
-    dt = datetime.fromtimestamp(path.stat().st_mtime)
+def parse_date_string(raw: object) -> tuple[str, str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="ignore").strip()
+    else:
+        text = str(raw).strip()
+    if not text:
+        return None
+
+    m = DATE_RE.search(text)
+    if m:
+        yr, mo, day = m.group(1), m.group(2), m.group(3)
+        hh = m.group(4) or "00"
+        mm = m.group(5) or "00"
+        ss = m.group(6) or "00"
+        try:
+            dt = datetime(int(yr), int(mo), int(day), int(hh), int(mm), int(ss))
+            return str(dt.year), dt.strftime("%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            return yr, f"{yr}-01-01T00:00:00"
+
+    yr_match = re.search(r"\b((?:19|20)\d{2})\b", text)
+    if yr_match:
+        yr = yr_match.group(1)
+        return yr, f"{yr}-01-01T00:00:00"
+    return None
+
+
+def extract_date_meta(path: Path, im: Image.Image | None = None) -> tuple[str, str]:
+    # 1. EXIF & Exif IFD capture timestamps
+    if im is not None:
+        try:
+            exif = im.getexif()
+            if exif:
+                ifd = {}
+                if EXIF_IFD_TAG in exif:
+                    try:
+                        ifd = exif.get_ifd(EXIF_IFD_TAG) or {}
+                    except Exception:
+                        ifd = {}
+
+                for tag_id in EXIF_DATE_TAGS:
+                    parsed = parse_date_string(ifd.get(tag_id)) or parse_date_string(exif.get(tag_id))
+                    if parsed:
+                        return parsed
+        except Exception:
+            pass
+
+        # 2. PNG / WebP / XMP info metadata fallbacks
+        try:
+            info = im.info or {}
+            for key in ("DateTimeOriginal", "Creation Time", "date:create", "exif"):
+                if key in info:
+                    parsed = parse_date_string(info.get(key))
+                    if parsed:
+                        return parsed
+        except Exception:
+            pass
+
+    # 3. Filesystem creation time (birthtime) before mtime
+    stat = path.stat()
+    birth = getattr(stat, "st_birthtime", None)
+    ts = birth if (birth is not None and birth > 0) else stat.st_mtime
+    dt = datetime.fromtimestamp(ts)
     return str(dt.year), dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
@@ -75,7 +125,6 @@ def main() -> None:
     if manifest_path.exists() and not args.force:
         prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    # Collect non-thumb photos so thumbs/ is never re-indexed
     resolved_thumbs = thumbs_dir.resolve()
     photos = sorted(
         p for p in source_dir.rglob("*")
@@ -112,8 +161,7 @@ def main() -> None:
             continue
 
         with Image.open(src) as im:
-            exif = im.getexif()
-            year, taken_at = extract_date_meta(src, exif)
+            year, taken_at = extract_date_meta(src, im)
 
             im = ImageOps.exif_transpose(im)
             orig_w, orig_h = im.size
@@ -145,7 +193,6 @@ def main() -> None:
         entries.append(entry)
         processed += 1
 
-    # Remove orphaned thumbnails using relative paths so same-named files in subfolders never collide
     prefix = args.thumb_web_prefix.rstrip("/") + "/"
     current_thumbs = set()
     for v in next_manifest.values():
