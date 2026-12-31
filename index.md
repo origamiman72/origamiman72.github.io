@@ -4,7 +4,7 @@ title: Abhik Ahuja
 ---
 <link rel="stylesheet" href="/assets/css/home.css">
  <div class="banner">
-  <img src="/assets/images/photography/00_starry_campanile.jpg" class="banner-pic"/>
+  <img src="/assets/images/photography/bay area/00_starry_campanile.jpg" class="banner-pic"/>
  </div>
  <div class="row">
   <div class="left">
